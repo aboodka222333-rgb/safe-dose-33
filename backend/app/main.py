@@ -1,0 +1,163 @@
+"""FastAPI entry point for Safe-Dose 3.2 — Unified Consumer, Clinical, Enterprise & Dev CDSS."""
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from scalar_fastapi import get_scalar_api_reference
+
+from app.config import DB_PATH, EVIDENCE_BADGE_V3, FRONTEND_DIST_DIR
+from app.db.database import get_settings, init_db
+from app.db.demo_seed import seed_demo_db
+from app.engine.pipeline import SafeDoseEngine
+from app.routers import (
+    analysis,
+    auth_demo,
+    cds_hooks,
+    clinical_protected,
+    external,
+    governance,
+    graph,
+    multimodal,
+    operations,
+    osce,
+    patient,
+)
+
+audit_logger = logging.getLogger("safedose.zero_retention")
+
+
+def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) -> FastAPI:
+    resolved_db = Path(db_path) if db_path is not None else DB_PATH
+    resolved_demo_db = (
+        Path(demo_db_path)
+        if demo_db_path is not None
+        else resolved_db.parent / "demo_seed.sqlite"
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        journal_mode = init_db(resolved_db)
+        demo_info = seed_demo_db(resolved_demo_db, reset=False)
+        app.state.db_path = resolved_db
+        app.state.demo_db_path = resolved_demo_db
+        app.state.db_journal_mode = journal_mode
+        app.state.demo_seed_info = demo_info
+        app.state.engine = SafeDoseEngine()
+        yield
+
+    app = FastAPI(
+        title="Safe-Dose 3.2 — Enterprise Clinical Decision Support System (CDSS)",
+        description=(
+            "Multimodal LASA Medication Safety Platform supporting Consumers, Pharmacists, "
+            "Physicians, and HL7 FHIR R4 / GS1 DataMatrix Developers. "
+            "Dual-DB isolated (`prod.sqlite` vs `demo_seed.sqlite`) with Zero-Retention RAM Vision."
+        ),
+        version="3.2.0",
+        openapi_url="/api/openapi.json",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+
+    # Zero-Retention structured access logger: emits ONLY correlation ID, method, route, status, latency.
+    # NEVER logs request bodies, camera frames, passwords, or PHI.
+    @app.middleware("http")
+    async def zero_retention_logging_middleware(request: Request, call_next):
+        corr_id = request.headers.get("X-Correlation-ID") or uuid.uuid4().hex
+        start = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        response.headers["X-Correlation-ID"] = corr_id
+        audit_logger.info(
+            "cid=%s method=%s path=%s status=%s latency_ms=%.2f",
+            corr_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        return response
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/docs", include_in_schema=False)
+    async def scalar_docs():
+        return get_scalar_api_reference(
+            openapi_url=app.openapi_url,
+            title="Safe-Dose 3.2 API Reference (Scalar)",
+        )
+
+    @app.get("/api/v1/health", tags=["System"])
+    async def health_check():
+        eng: SafeDoseEngine = app.state.engine
+        settings = get_settings(app.state.db_path)
+        return {
+            "status": "ok",
+            "version": "3.0.0",
+            "platform_release": "3.2.0",
+            "evidence_badge": EVIDENCE_BADGE_V3,
+            "db_journal_mode": app.state.db_journal_mode,
+            "dual_db_isolation": True,
+            "prod_db": app.state.db_path.name,
+            "demo_db": app.state.demo_db_path.name,
+            "kb_pairs": len(eng.registry.pairs),
+            "kb_unique_drugs": len(eng.registry.drugs),
+            "gs1_mod10_verified": bool(eng.registry.metadata.get("gs1_mod10_verified", False)),
+            "settings": settings,
+            "ml_cv_metrics": eng.ml.cv_metrics,
+        }
+
+    # Auth, Demo Sandbox, Patient Portal & Scope-Protected Clinical APIs
+    app.include_router(auth_demo.router)
+    app.include_router(patient.router)
+    app.include_router(clinical_protected.router)
+
+    # Core Safe-Dose 3.0 APIs (dual-DB aware via get_request_db)
+    app.include_router(analysis.router)
+    app.include_router(external.router)
+    app.include_router(multimodal.router)
+    app.include_router(cds_hooks.router)
+    app.include_router(graph.router)
+    app.include_router(operations.router)
+    app.include_router(osce.router)
+    app.include_router(governance.router)
+
+    # Single-port SPA serving when frontend/dist exists (registered AFTER /api routes).
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    index_html = FRONTEND_DIST_DIR / "index.html"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    if index_html.exists():
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str):
+            if full_path.startswith("api/") or full_path == "api" or full_path.startswith("cds-services"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            candidate = FRONTEND_DIST_DIR / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(index_html))
+
+    return app
+
+
+app = create_app()
