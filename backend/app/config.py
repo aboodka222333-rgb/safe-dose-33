@@ -13,6 +13,7 @@ DEMO_DB_PATH = DATA_DIR / "demo_seed.sqlite"
 DB_PATH = PROD_DB_PATH
 DEMO_FIXTURE_PATH = DATA_DIR / "demo_seed_fixture.json"
 REGISTRY_PATH = DATA_DIR / "lasa_registry.json"
+MASTER_LASA_15K_JSON_PATH = BACKEND_DIR / "data" / "Safe-Dose_Master_LASA_15000_Database.json"
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 JWT_SECRET = os.environ.get(

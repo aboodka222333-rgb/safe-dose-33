@@ -1,0 +1,274 @@
+{
+  "namespace": "v3_4_ml_engineering_benchmark",
+  "mode": "BEAST_MODE_10FOLD_4MODEL_GPU_DISTILLATION",
+  "note": "Strictly separated from V1.0 Validated Clinical Baseline (n=250, Acc 97.6%, MCC 0.952).",
+  "trained_at_utc": "2026-12-29T16:44:43.909501+00:00",
+  "training_duration_min": 76.15,
+  "hardware": {
+    "cpu_threads": 12,
+    "cuda_used": true
+  },
+  "dataset_summary": {
+    "tier1_pairs_evaluated": 3420,
+    "tier2_pairs_available": 31185,
+    "augmentation_used": false,
+    "cv_strategy": "10-Fold Balanced Positive-Graph Drug-Disjoint CV (0 drug overlap verified)"
+  },
+  "teacher_ensemble": {
+    "models": [
+      "lgb",
+      "xgb",
+      "cat",
+      "mlp"
+    ],
+    "stacking_weights": {
+      "lgb": 0.0,
+      "xgb": 0.0,
+      "cat": 0.9195,
+      "mlp": 0.0805
+    },
+    "bag_seeds": 5,
+    "distillation_alpha": 0.8442,
+    "student_boost_rounds": 300,
+    "calibrator_type": "isotonic",
+    "optimal_threshold": 0.375
+  },
+  "artifact_sizes_kb": {
+    "lasa_lgbm.txt": 611.0,
+    "tfidf_vectorizer.joblib": 120.5,
+    "calibrator.joblib": 1.2
+  },
+  "ablation_tier1_disjoint_cv": {
+    "levenshtein_baseline": {
+      "roc_auc": 0.8807040627885503,
+      "pr_auc": 0.8394242386152904,
+      "mcc": 0.5644884894170453,
+      "f1": 0.6059880239520958,
+      "accuracy": 0.8076023391812865,
+      "sensitivity": 0.443859649122807,
+      "specificity": 0.9894736842105263,
+      "precision": 0.9547169811320755,
+      "high_alert_recall": 0.43137254901960786,
+      "brier_score": 0.1435939520597458,
+      "ece": 0.14730705689007084,
+      "confusion_matrix": {
+        "tp": 506,
+        "fp": 24,
+        "tn": 2256,
+        "fn": 634
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.8673,
+          0.8941
+        ],
+        "mcc": [
+          0.5394,
+          0.589
+        ],
+        "f1": [
+          0.5781,
+          0.6323
+        ]
+      }
+    },
+    "jaro_winkler_baseline": {
+      "roc_auc": 0.8719444444444444,
+      "pr_auc": 0.8266947661810997,
+      "mcc": 0.6196436933011423,
+      "f1": 0.7238658777120316,
+      "accuracy": 0.8362573099415205,
+      "sensitivity": 0.643859649122807,
+      "specificity": 0.9324561403508772,
+      "precision": 0.8265765765765766,
+      "high_alert_recall": 0.6323529411764706,
+      "brier_score": 0.24926884472370148,
+      "ece": 0.3204421609465839,
+      "confusion_matrix": {
+        "tp": 734,
+        "fp": 154,
+        "tn": 2126,
+        "fn": 406
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.858,
+          0.8854
+        ],
+        "mcc": [
+          0.5919,
+          0.6464
+        ],
+        "f1": [
+          0.7005,
+          0.7449
+        ]
+      }
+    },
+    "fda_poca_proxy_55": {
+      "roc_auc": 0.90390716374269,
+      "pr_auc": 0.8665626568424725,
+      "mcc": 0.6627396552949598,
+      "f1": 0.7564665690580771,
+      "accuracy": 0.854093567251462,
+      "sensitivity": 0.6798245614035088,
+      "specificity": 0.9412280701754386,
+      "precision": 0.8525852585258525,
+      "high_alert_recall": 0.6568627450980392,
+      "brier_score": 0.16252386569976807,
+      "ece": 0.21406133865490995,
+      "confusion_matrix": {
+        "tp": 775,
+        "fp": 134,
+        "tn": 2146,
+        "fn": 365
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.8919,
+          0.9155
+        ],
+        "mcc": [
+          0.6361,
+          0.69
+        ],
+        "f1": [
+          0.735,
+          0.7767
+        ]
+      }
+    },
+    "fda_poca_proxy_70": {
+      "roc_auc": 0.90390716374269,
+      "pr_auc": 0.8665626568424725,
+      "mcc": 0.4405201400262637,
+      "f1": 0.4271978021978022,
+      "accuracy": 0.756140350877193,
+      "sensitivity": 0.27280701754385966,
+      "specificity": 0.9978070175438597,
+      "precision": 0.9841772151898734,
+      "high_alert_recall": 0.30392156862745096,
+      "brier_score": 0.16252386569976807,
+      "ece": 0.21406133865490995,
+      "confusion_matrix": {
+        "tp": 311,
+        "fp": 5,
+        "tn": 2275,
+        "fn": 829
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.8919,
+          0.9155
+        ],
+        "mcc": [
+          0.4144,
+          0.4638
+        ],
+        "f1": [
+          0.3929,
+          0.457
+        ]
+      }
+    },
+    "bilingual_g2p_rule": {
+      "roc_auc": 0.8802506540473991,
+      "pr_auc": 0.8312651478447384,
+      "mcc": 0.6030841217771777,
+      "f1": 0.7402433906840118,
+      "accuracy": 0.8190058479532164,
+      "sensitivity": 0.7736842105263158,
+      "specificity": 0.8416666666666667,
+      "precision": 0.7095736122284795,
+      "high_alert_recall": 0.7598039215686274,
+      "brier_score": 0.20247499644756317,
+      "ece": 0.2594955325725744,
+      "confusion_matrix": {
+        "tp": 882,
+        "fp": 361,
+        "tn": 1919,
+        "fn": 258
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.8669,
+          0.8932
+        ],
+        "mcc": [
+          0.5723,
+          0.6313
+        ],
+        "f1": [
+          0.7189,
+          0.7599
+        ]
+      }
+    },
+    "teacher_ensemble_4model_gpu": {
+      "roc_auc": 0.9336907510003077,
+      "pr_auc": 0.9033754367716674,
+      "mcc": 0.7156551195963442,
+      "f1": 0.8047772163527791,
+      "accuracy": 0.8757309941520468,
+      "sensitivity": 0.7684210526315789,
+      "specificity": 0.9293859649122806,
+      "precision": 0.8447444551591128,
+      "high_alert_recall": 0.7401960784313726,
+      "brier_score": 0.08941834078678962,
+      "ece": 0.012024484553297823,
+      "confusion_matrix": {
+        "tp": 876,
+        "fp": 161,
+        "tn": 2119,
+        "fn": 264
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.924,
+          0.9429
+        ],
+        "mcc": [
+          0.6895,
+          0.7408
+        ],
+        "f1": [
+          0.7858,
+          0.8226
+        ]
+      }
+    },
+    "safedose_v34_distilled_student": {
+      "roc_auc": 0.9354253231763618,
+      "pr_auc": 0.8962474112232062,
+      "mcc": 0.7238097060173873,
+      "f1": 0.8154997798326729,
+      "accuracy": 0.8774853801169591,
+      "sensitivity": 0.8122807017543859,
+      "specificity": 0.9100877192982456,
+      "precision": 0.8187444739168878,
+      "high_alert_recall": 0.7843137254901961,
+      "brier_score": 0.08795067904757338,
+      "ece": 1.399140712320007e-17,
+      "confusion_matrix": {
+        "tp": 926,
+        "fp": 205,
+        "tn": 2075,
+        "fn": 214
+      },
+      "ci_95": {
+        "roc_auc": [
+          0.9261,
+          0.9442
+        ],
+        "mcc": [
+          0.6991,
+          0.7481
+        ],
+        "f1": [
+          0.7972,
+          0.8323
+        ]
+      }
+    }
+  }
+}

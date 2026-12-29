@@ -140,6 +140,33 @@ CREATE INDEX IF NOT EXISTS idx_osce_completed ON osce_sessions(completed_at DESC
 CREATE INDEX IF NOT EXISTS idx_cache_expires ON api_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE INDEX IF NOT EXISTS idx_patient_meds_owner ON patient_medications(owner_user_id, schedule_slot);
+
+CREATE TABLE IF NOT EXISTS lasa_pairs (
+    pair_id TEXT PRIMARY KEY,
+    evidence_tier TEXT NOT NULL,
+    drug_a TEXT NOT NULL,
+    drug_b TEXT NOT NULL,
+    drug_a_normalized TEXT NOT NULL,
+    drug_b_normalized TEXT NOT NULL,
+    rxcui_a TEXT,
+    rxcui_b TEXT,
+    category TEXT NOT NULL,
+    tall_man_listed INTEGER NOT NULL DEFAULT 0,
+    same_first_letter INTEGER NOT NULL DEFAULT 0,
+    length_diff INTEGER NOT NULL DEFAULT 0,
+    bisim_score REAL NOT NULL DEFAULT 0.0,
+    orthographic_similarity REAL NOT NULL DEFAULT 0.0,
+    phonetic_similarity REAL NOT NULL DEFAULT 0.0,
+    poca_combined_score REAL NOT NULL DEFAULT 0.0,
+    authority_count INTEGER NOT NULL DEFAULT 0,
+    authorities TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX IF NOT EXISTS idx_lasa_drug_a_norm ON lasa_pairs(drug_a_normalized);
+CREATE INDEX IF NOT EXISTS idx_lasa_drug_b_norm ON lasa_pairs(drug_b_normalized);
+CREATE INDEX IF NOT EXISTS idx_lasa_evidence_tier ON lasa_pairs(evidence_tier);
+CREATE INDEX IF NOT EXISTS idx_lasa_category ON lasa_pairs(category);
+CREATE INDEX IF NOT EXISTS idx_lasa_poca_desc ON lasa_pairs(poca_combined_score DESC);
 """
 
 

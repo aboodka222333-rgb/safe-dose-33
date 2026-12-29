@@ -1,7 +1,8 @@
-"""FastAPI entry point for Safe-Dose 3.2 — Unified Consumer, Clinical, Enterprise & Dev CDSS."""
+"""FastAPI entry point for Safe-Dose 3.4 — Unified Consumer, Clinical, Enterprise & Dev CDSS."""
 from __future__ import annotations
 
 import logging
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from scalar_fastapi import get_scalar_api_reference
 
-from app.config import DB_PATH, EVIDENCE_BADGE_V3, FRONTEND_DIST_DIR
+from app.config import BACKEND_DIR, DB_PATH, EVIDENCE_BADGE_V3, FRONTEND_DIST_DIR
 from app.db.database import get_settings, init_db
 from app.db.demo_seed import seed_demo_db
 from app.engine.pipeline import SafeDoseEngine
@@ -25,11 +26,19 @@ from app.routers import (
     external,
     governance,
     graph,
+    lasa_15k,
+    ml_v3,
     multimodal,
     operations,
     osce,
     patient,
 )
+
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from scripts.import_15k_lasa import ensure_15k_lasa_imported
+from ml.ml_engine import get_ml_engine
 
 audit_logger = logging.getLogger("safedose.zero_retention")
 
@@ -45,22 +54,25 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         journal_mode = init_db(resolved_db)
+        lasa_import_info = ensure_15k_lasa_imported(resolved_db)
         demo_info = seed_demo_db(resolved_demo_db, reset=False)
         app.state.db_path = resolved_db
         app.state.demo_db_path = resolved_demo_db
         app.state.db_journal_mode = journal_mode
+        app.state.lasa_import_info = lasa_import_info
         app.state.demo_seed_info = demo_info
         app.state.engine = SafeDoseEngine()
+        app.state.ml_v34 = get_ml_engine()
         yield
 
     app = FastAPI(
-        title="Safe-Dose 3.2 — Enterprise Clinical Decision Support System (CDSS)",
+        title="Safe-Dose 3.4 — Enterprise Clinical Decision Support System (CDSS)",
         description=(
             "Multimodal LASA Medication Safety Platform supporting Consumers, Pharmacists, "
             "Physicians, and HL7 FHIR R4 / GS1 DataMatrix Developers. "
-            "Dual-DB isolated (`prod.sqlite` vs `demo_seed.sqlite`) with Zero-Retention RAM Vision."
+            "15,000-Pair SQLite WAL Master Catalog + Dual-DB Isolation (`prod.sqlite` vs `demo_seed.sqlite`)."
         ),
-        version="3.2.0",
+        version="3.4.0",
         openapi_url="/api/openapi.json",
         docs_url=None,
         redoc_url=None,
@@ -113,7 +125,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
         return {
             "status": "ok",
             "version": "3.0.0",
-            "platform_release": "3.2.0",
+            "platform_release": "3.4.0",
             "evidence_badge": EVIDENCE_BADGE_V3,
             "db_journal_mode": app.state.db_journal_mode,
             "dual_db_isolation": True,
@@ -121,6 +133,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
             "demo_db": app.state.demo_db_path.name,
             "kb_pairs": len(eng.registry.pairs),
             "kb_unique_drugs": len(eng.registry.drugs),
+            "lasa_15k_rows": int(app.state.lasa_import_info.get("row_count", 0)),
             "gs1_mod10_verified": bool(eng.registry.metadata.get("gs1_mod10_verified", False)),
             "settings": settings,
             "ml_cv_metrics": eng.ml.cv_metrics,
@@ -137,9 +150,11 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.include_router(multimodal.router)
     app.include_router(cds_hooks.router)
     app.include_router(graph.router)
+    app.include_router(lasa_15k.router)
     app.include_router(operations.router)
     app.include_router(osce.router)
     app.include_router(governance.router)
+    app.include_router(ml_v3.router)
 
     # Single-port SPA serving when frontend/dist exists (registered AFTER /api routes).
     assets_dir = FRONTEND_DIST_DIR / "assets"
