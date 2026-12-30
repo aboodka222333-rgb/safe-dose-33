@@ -13,6 +13,7 @@ pyarabic>=0.6.15
 pillow>=10.0.0
 segno>=1.6.1
 openpyxl>=3.1.5
+reportlab>=4.2.0
 pyjwt>=2.9.0
 pwdlib[argon2]>=0.2.1
 scalar-fastapi>=1.0.3

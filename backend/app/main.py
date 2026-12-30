@@ -25,6 +25,7 @@ from app.routers import (
     analysis,
     auth_demo,
     barcode_v3,
+    cbahi_v4,
     cds_hooks,
     clinical_protected,
     external,
@@ -170,6 +171,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.include_router(ml_v3.router)
     app.include_router(barcode_v3.router)
     app.include_router(alert_fatigue_v3.router)
+    app.include_router(cbahi_v4.router)
 
     # Single-port SPA serving when frontend/dist exists (registered AFTER /api routes).
     assets_dir = FRONTEND_DIST_DIR / "assets"
