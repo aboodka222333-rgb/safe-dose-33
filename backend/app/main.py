@@ -15,9 +15,11 @@ from fastapi.staticfiles import StaticFiles
 from scalar_fastapi import get_scalar_api_reference
 
 from app.config import BACKEND_DIR, DB_PATH, EVIDENCE_BADGE_V3, FRONTEND_DIST_DIR
+from app.core.smart_config import router as smart_config_router
 from app.db.database import get_settings, init_db
 from app.db.demo_seed import seed_demo_db
 from app.engine.pipeline import SafeDoseEngine
+from app.routes.cds_hooks import router as cds_hooks_v2_router, warm_cds_lasa_index
 from app.routers import (
     analysis,
     auth_demo,
@@ -63,6 +65,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
         app.state.demo_seed_info = demo_info
         app.state.engine = SafeDoseEngine()
         app.state.ml_v34 = get_ml_engine()
+        warm_cds_lasa_index(resolved_db)
         yield
 
     app = FastAPI(
@@ -101,10 +104,14 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
-            "http://127.0.0.1:5173",
+            "https://sandbox.cds-hooks.org",
+            "https://fhir.epic.com",
+            "https://open.epic.com",
+            "https://safe-dose-330.netlify.app",
             "http://localhost:5173",
-            "http://127.0.0.1:8000",
+            "http://127.0.0.1:5173",
             "http://localhost:8000",
+            "http://127.0.0.1:8000",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -148,6 +155,8 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.include_router(analysis.router)
     app.include_router(external.router)
     app.include_router(multimodal.router)
+    app.include_router(cds_hooks_v2_router)
+    app.include_router(smart_config_router)
     app.include_router(cds_hooks.router)
     app.include_router(graph.router)
     app.include_router(lasa_15k.router)
