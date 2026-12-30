@@ -22,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from rapidfuzz import fuzz
 
 from app.config import BACKEND_DIR, DB_PATH
+from app.core.alert_fatigue_engine import get_alert_fatigue_engine
+from app.core.alert_logger import get_alert_logger
 from app.db.database import get_connection, init_db
 
 if str(BACKEND_DIR) not in sys.path:
@@ -800,12 +802,17 @@ def _evaluate_cds_lasa_request(
             detail=f"Unsupported CDS Hook '{hook_name}'. Expected 'order-select' or 'order-sign'.",
         )
 
+    fatigue_engine = get_alert_fatigue_engine()
+    policy = fatigue_engine.get_policy()
+    shadow_active = bool(policy.shadow_mode_enabled)
+
     target_orders, all_orders = extract_fhir_orders(payload)
     if not target_orders:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return CDSHookResponse(cards=[]), elapsed_ms
 
     cards: List[CDSCard] = []
+    pending_logs: List[Dict[str, Any]] = []
 
     for order in target_orders:
         base_incoming = extract_base_generic_name(order.drug_name)
@@ -818,18 +825,21 @@ def _evaluate_cds_lasa_request(
             base_incoming = extract_base_generic_name(core_name)
         ordered_is_ha = bool(is_high_alert(core_name) or is_high_alert(order.drug_name))
 
-        # Also check live cross-order collisions inside the patient's active/draft FHIR profile
+        # Index active/draft FHIR profile orders by generic base so cross-route context is preserved
         candidate_list: List[CandidateTuple] = list(db_candidates)
         existing_partner_bases = {
             extract_base_generic_name(c[0]) for c in candidate_list if extract_base_generic_name(c[0])
         }
+        profile_partner_map: Dict[str, ExtractedFhirOrder] = {}
         for other in all_orders:
             base_other = extract_base_generic_name(other.drug_name)
-            if not base_other or base_other == base_incoming or base_other in existing_partner_bases:
+            if not base_other or base_other == base_incoming:
                 continue
-            if base_incoming and fuzz.ratio(base_incoming, base_other) >= 58.0:
+            if base_other not in profile_partner_map:
+                profile_partner_map[base_other] = other
+            if base_other not in existing_partner_bases and base_incoming and fuzz.ratio(base_incoming, base_other) >= 58.0:
                 other_core = base_other.title()
-                candidate_list.insert(0, (other_core, 1, 0.80, False, "Profile-Collision"))
+                candidate_list.insert(0, (other_core, 2, 0.80, False, "Profile-Collision"))
                 existing_partner_bases.add(base_other)
 
         if not candidate_list:
@@ -844,21 +854,74 @@ def _evaluate_cds_lasa_request(
             if not base_candidate or base_incoming == base_candidate:
                 continue
 
-            partner_is_ha = bool(is_high_alert(partner_name))
-            # Fast zero-fatigue pre-gate: skip low-POCA non-high-alert Tier-2 pairs (< 0.05ms path)
-            if tier_num == 2 and not ordered_is_ha and not partner_is_ha and db_poca < 0.68:
+            partner_order = profile_partner_map.get(base_candidate)
+            partner_is_ha = bool(
+                is_high_alert(partner_name)
+                or (partner_order is not None and is_high_alert(partner_order.drug_name))
+            )
+            # Fast zero-fatigue pre-gate: skip distant low-POCA non-high-alert Tier-2 catalog entries (< 0.05ms path)
+            if (
+                partner_order is None
+                and tier_num == 2
+                and not ordered_is_ha
+                and not partner_is_ha
+                and db_poca < 0.68
+            ):
                 continue
 
             partner_for_ml = base_candidate if _BASE_STOPWORDS_RE.search(partner_name) else partner_name
             pred = ml_engine.predict_pair(drug_a=core_name, drug_b=partner_for_ml)
             screened += 1
 
-            indicator = _classify_cds_indicator(
-                pred=pred,
-                tier_num=tier_num,
-                db_poca=db_poca,
-                ordered_is_ha=ordered_is_ha,
+            ml_prob = float(pred.get("calibrated_probability", 0.0))
+            ml_poca = float((pred.get("poca_scores") or {}).get("combined", 0.0))
+            effective_poca = max(float(db_poca), ml_poca)
+            is_t4 = bool(
+                pred.get("guardrail_triggered", False)
+                or pred.get("clinical_action") == "CRITICAL_HARD_STOP"
             )
+            matched_route = partner_order.route if partner_order is not None else ""
+            matched_form = partner_order.dosage_form if partner_order is not None else ""
+            matched_raw_label = partner_order.drug_name if partner_order is not None else partner_name
+
+            decision = fatigue_engine.evaluate(
+                drug_incoming=order.drug_name or core_name,
+                drug_matched=matched_raw_label,
+                ml_risk_score=ml_prob,
+                poca_score=effective_poca,
+                tier_num=1 if tier_num == 1 else 2,
+                incoming_route=order.route,
+                matched_route=matched_route,
+                incoming_form=order.dosage_form,
+                matched_form=matched_form,
+                is_tier4_hard_stop=is_t4,
+                either_high_alert=bool(pred.get("either_high_alert", False) or ordered_is_ha or partner_is_ha),
+                incoming_is_high_alert=ordered_is_ha,
+                policy=policy,
+            )
+
+            clean_partner_log = (
+                base_candidate.title()
+                if partner_for_ml.islower()
+                else str(partner_for_ml).strip()
+            )
+            pending_logs.append(
+                {
+                    "source_channel": "cds_hooks",
+                    "hook_name": hook_name,
+                    "drug_incoming": core_name,
+                    "drug_matched": clean_partner_log,
+                    "risk_tier": decision.risk_tier,
+                    "ml_risk_score": ml_prob,
+                    "poca_score": effective_poca,
+                    "action_taken": decision.action_taken,
+                    "suppression_reason": decision.suppression_reason,
+                    "shadow_mode": 1 if shadow_active else 0,
+                    "latency_ms": 0.0,
+                }
+            )
+
+            indicator = decision.cds_indicator
             if indicator is not None:
                 if best_match is None or severity_rank[indicator] > severity_rank[best_match[0]]:
                     best_match = (indicator, pred, tier_num)
@@ -868,7 +931,7 @@ def _evaluate_cds_lasa_request(
             if screened >= 2:
                 break
 
-        if best_match is not None:
+        if best_match is not None and not shadow_active:
             ind, pred_res, t_num = best_match
             cards.append(
                 _build_cds_card(
@@ -880,7 +943,15 @@ def _evaluate_cds_lasa_request(
                 )
             )
 
+    infer_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if pending_logs:
+        for entry in pending_logs:
+            entry["latency_ms"] = infer_ms
+        get_alert_logger().log_alerts_batch(pending_logs)
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if shadow_active:
+        return CDSHookResponse(cards=[]), elapsed_ms
     return CDSHookResponse(cards=cards), elapsed_ms
 
 

@@ -18,6 +18,8 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, model_validator
 
 from app.config import BACKEND_DIR, DB_PATH
+from app.core.alert_fatigue_engine import InterventionLevel, get_alert_fatigue_engine
+from app.core.alert_logger import get_alert_logger
 from app.db.sfda_store import get_sfda_store
 
 if str(BACKEND_DIR) not in sys.path:
@@ -108,6 +110,8 @@ class BarcodeLasaMatch(BaseModel):
     high_alert_class: str = ""
     calibrated_probability: float
     calibrated_probability_pct: float
+    v40_contextual_score: Optional[float] = None
+    v40_model_active: bool = False
     risk_tier: RiskTierLiteral
     poca_tier: str
     evidence_cohort: Literal["TIER_1_CONFIRMED", "SFDA_SAUDI_EN_AR", "TIER_2_POCA_SCREENING"]
@@ -126,6 +130,8 @@ class BarcodeLasaMatch(BaseModel):
     top_shap_drivers: List[ShapDriverItem]
     guidance_en: str
     guidance_ar: str
+    intervention_level: InterventionLevel = "INTERRUPTIVE"
+    suppression_reason: Optional[str] = None
 
 
 class EvidenceSeparationSummary(BaseModel):
@@ -140,6 +146,8 @@ class BarcodeCheckResponse(BaseModel):
     scanned_drug: SFDADrugSummary
     tier4_hard_stop: bool
     highest_risk_tier: RiskTierLiteral
+    v40_model_active: bool = False
+    v40_contextual_score: Optional[float] = None
     clinical_alert_en: str
     clinical_alert_ar: str
     lasa_matches: List[BarcodeLasaMatch]
@@ -199,7 +207,71 @@ async def check_barcode_lasa(
         sfda_store=store,
     )
 
+    fatigue_engine = get_alert_fatigue_engine()
+    policy = fatigue_engine.get_policy()
+    scanned_summary = evaluation.get("scanned_drug") or drug
+    incoming_label = str(
+        scanned_summary.get("trade_name_en") or scanned_summary.get("scientific_name") or ""
+    ).strip()
+    incoming_route = str(scanned_summary.get("route") or "")
+    incoming_form = str(scanned_summary.get("dosage_form") or "")
+    incoming_ha = bool(scanned_summary.get("is_high_alert"))
+
+    batch_logs: List[Dict[str, Any]] = []
+    for match in evaluation.get("lasa_matches") or []:
+        ml_prob = float(match.get("calibrated_probability", 0.0))
+        poca_comb = float((match.get("poca_scores") or {}).get("combined", 0.0))
+        is_t4 = bool(
+            match.get("tier4_hard_stop") or match.get("risk_tier") == "TIER_4_HARD_STOP"
+        )
+        is_t1 = bool(
+            match.get("evidence_cohort") == "TIER_1_CONFIRMED"
+            or match.get("risk_tier") == "TIER_1_CONFIRMED"
+        )
+        matched_label = str(
+            match.get("confusable_drug_en") or match.get("scientific_name") or ""
+        ).strip()
+
+        decision = fatigue_engine.evaluate(
+            drug_incoming=incoming_label,
+            drug_matched=matched_label,
+            ml_risk_score=ml_prob,
+            poca_score=poca_comb,
+            tier_num=1 if is_t1 else 2,
+            incoming_route=incoming_route,
+            matched_route=str(match.get("route") or ""),
+            incoming_form=incoming_form,
+            matched_form=str(match.get("dosage_form") or ""),
+            is_tier4_hard_stop=is_t4,
+            either_high_alert=bool(match.get("either_high_alert")),
+            incoming_is_high_alert=incoming_ha,
+            policy=policy,
+        )
+        match["intervention_level"] = decision.action_taken
+        match["suppression_reason"] = decision.suppression_reason
+
+        batch_logs.append(
+            {
+                "source_channel": "barcode",
+                "hook_name": "barcode-check",
+                "drug_incoming": incoming_label,
+                "drug_matched": matched_label,
+                "risk_tier": decision.risk_tier,
+                "ml_risk_score": ml_prob,
+                "poca_score": poca_comb,
+                "action_taken": decision.action_taken,
+                "suppression_reason": decision.suppression_reason,
+                "shadow_mode": 1 if policy.shadow_mode_enabled else 0,
+                "latency_ms": 0.0,
+            }
+        )
+
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if batch_logs:
+        for entry in batch_logs:
+            entry["latency_ms"] = total_ms
+        get_alert_logger().log_alerts_batch(batch_logs)
+
     evaluation["inference_ms"] = total_ms
     evaluation["lookup_mode"] = lookup_mode
     evaluation["normalized_gtin"] = drug["gtin"]

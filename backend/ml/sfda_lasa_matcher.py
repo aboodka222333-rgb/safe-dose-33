@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import lightgbm as lgb
 import numpy as np
 from rapidfuzz import fuzz
 
@@ -58,33 +60,40 @@ RISK_TIER_PRIORITY: Dict[str, int] = {
 }
 
 # Published ISMP / Saudi FDA (SFDA) Medication Safety Bulletin confirmed brand/generic LASA pairs
+_SFDA_CONFIRMED_LASA_PAIRS_LIST: Tuple[Tuple[str, str], ...] = (
+    ("losec", "lasix"),
+    ("amaryl", "reminyl"),
+    ("lamisil", "lamictal"),
+    ("celebrex", "celexa"),
+    ("plavix", "pradaxa"),
+    ("humalog", "humulin"),
+    ("vinblastine", "vincristine"),
+    ("hydralazine", "hydroxyzine"),
+    ("glipizide", "glyburide"),
+    ("ciprobay", "cipralex"),
+    ("concor", "coversyl"),
+    ("voltaren", "valsartan"),
+    ("augmentin", "amoxil"),
+    ("panadol", "pantoloc"),
+    ("glucophage", "glucovance"),
+    ("lipitor", "liptruzet"),
+    ("nexium", "norvasc"),
+    ("euthyrox", "eucarbon"),
+    ("lantus", "luvox"),
+    ("coumadin", "kemadrin"),
+    ("morphine", "hydromorphone"),
+    ("zyrtec", "zantac"),
+)
+
 _SFDA_CONFIRMED_LASA_PAIRS: frozenset[Tuple[str, str]] = frozenset(
     tuple(sorted((a, b)))  # type: ignore[misc]
-    for a, b in (
-        ("losec", "lasix"),
-        ("amaryl", "reminyl"),
-        ("lamisil", "lamictal"),
-        ("celebrex", "celexa"),
-        ("plavix", "pradaxa"),
-        ("humalog", "humulin"),
-        ("vinblastine", "vincristine"),
-        ("hydralazine", "hydroxyzine"),
-        ("glipizide", "glyburide"),
-        ("ciprobay", "cipralex"),
-        ("concor", "coversyl"),
-        ("voltaren", "valsartan"),
-        ("augmentin", "amoxil"),
-        ("panadol", "pantoloc"),
-        ("glucophage", "glucovance"),
-        ("lipitor", "liptruzet"),
-        ("nexium", "norvasc"),
-        ("euthyrox", "eucarbon"),
-        ("lantus", "luvox"),
-        ("coumadin", "kemadrin"),
-        ("morphine", "hydromorphone"),
-        ("zyrtec", "zantac"),
-    )
+    for a, b in _SFDA_CONFIRMED_LASA_PAIRS_LIST
 )
+
+_SFDA_CONFIRMED_PARTNERS_MAP: Dict[str, List[str]] = {}
+for _a, _b in _SFDA_CONFIRMED_LASA_PAIRS_LIST:
+    _SFDA_CONFIRMED_PARTNERS_MAP.setdefault(_a, []).append(_b)
+    _SFDA_CONFIRMED_PARTNERS_MAP.setdefault(_b, []).append(_a)
 
 _ROUTE_SYNONYMS: Dict[str, str] = {
     "po": "oral",
@@ -100,6 +109,222 @@ _ROUTE_SYNONYMS: Dict[str, str] = {
 
 _SPACE_RE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"[\s/\-,()]+")
+_STRENGTH_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mcg|ug|mg|g|ml|%|iu|units)?")
+
+# Exact 24-feature schema matching `backend/ml/train_v40_saudi_contextual_beast.py`
+V40_FEATURE_NAMES: Tuple[str, ...] = (
+    "v34_ml_prob",
+    "v34_tier4_hard_stop",
+    "v34_shap_pos_sum",
+    "v34_shap_neg_sum",
+    "has_sfda_both",
+    "same_dosage_form",
+    "same_route_group",
+    "cross_route_incompatible",
+    "same_strength",
+    "strength_ratio",
+    "same_atc_prefix3",
+    "either_high_alert",
+    "sci_fuzz_ratio",
+    "sci_partial_ratio",
+    "saudi_trade_ratio",
+    "saudi_trade_partial",
+    "saudi_arabic_ratio",
+    "same_first_3_chars",
+    "same_last_3_chars",
+    "sci_len_diff",
+    "trade_len_diff",
+    "v34_cross_route_adjusted",
+    "v34_context_boosted",
+    "max_v34_or_saudi_trade",
+)
+
+_V40_ROUTE_GROUPS: Dict[str, str] = {
+    "oral": "systemic_enteral",
+    "po": "systemic_enteral",
+    "sublingual": "systemic_enteral",
+    "buccal": "systemic_enteral",
+    "iv": "parenteral",
+    "intravenous": "parenteral",
+    "im": "parenteral",
+    "intramuscular": "parenteral",
+    "sc": "parenteral",
+    "subcutaneous": "parenteral",
+    "injection": "parenteral",
+    "infusion": "parenteral",
+    "topical": "topical_local",
+    "dermal": "topical_local",
+    "cutaneous": "topical_local",
+    "ophthalmic": "ophthalmic_otic",
+    "eye": "ophthalmic_otic",
+    "otic": "ophthalmic_otic",
+    "ear": "ophthalmic_otic",
+    "nasal": "respiratory",
+    "inhalation": "respiratory",
+    "rectal": "rectal_vaginal",
+    "vaginal": "rectal_vaginal",
+}
+
+_V40_HIGH_ALERT_TOKENS: Tuple[str, ...] = (
+    "vinblastine", "vincristine", "methotrexate", "cisplatin", "doxorubicin", "paclitaxel",
+    "insulin", "heparin", "enoxaparin", "warfarin", "rivaroxaban", "apixaban", "dabigatran",
+    "morphine", "fentanyl", "oxycodone", "hydromorphone", "potassium chloride", "magnesium sulfate",
+    "epinephrine", "norepinephrine", "amiodarone", "digoxin", "propofol", "midazolam",
+    "glipizide", "glyburide", "glibenclamide", "glimepiride", "oxytocin",
+)
+
+_V40_MODEL_PATH = _BACKEND_DIR / "models" / "v40_saudi_contextual_lgbm.txt"
+_V40_BOOSTER_LOCK = threading.Lock()
+_V40_BOOSTER_LOADED = False
+_V40_BOOSTER: Optional[lgb.Booster] = None
+
+
+def _get_v40_contextual_booster(model_path: Optional[Path] = None) -> Optional[lgb.Booster]:
+    """Thread-safe lightweight loader for V4.0 Stage-2 LightGBM Booster (graceful V3.4 fallback if missing)."""
+    global _V40_BOOSTER_LOADED, _V40_BOOSTER
+    if model_path is not None:
+        resolved = Path(model_path)
+        if not resolved.is_file():
+            return None
+        try:
+            return lgb.Booster(model_file=str(resolved))
+        except Exception:
+            return None
+
+    if _V40_BOOSTER_LOADED:
+        return _V40_BOOSTER
+    with _V40_BOOSTER_LOCK:
+        if not _V40_BOOSTER_LOADED:
+            if _V40_MODEL_PATH.is_file():
+                try:
+                    _V40_BOOSTER = lgb.Booster(model_file=str(_V40_MODEL_PATH))
+                except Exception:
+                    _V40_BOOSTER = None
+            else:
+                _V40_BOOSTER = None
+            _V40_BOOSTER_LOADED = True
+    return _V40_BOOSTER
+
+
+def _v40_extract_route_group(route: Any, form: Any) -> str:
+    blob = f"{route or ''} {form or ''}".lower()
+    for key, grp in _V40_ROUTE_GROUPS.items():
+        if key in blob:
+            return grp
+    return "unknown"
+
+
+def _v40_extract_strength_mg(strength: Any) -> float:
+    m = _STRENGTH_RE.search(str(strength or "").lower())
+    if not m:
+        return -1.0
+    val = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit in ("mcg", "ug"):
+        return val / 1000.0
+    if unit == "g":
+        return val * 1000.0
+    return val
+
+
+def _build_v40_contextual_row(
+    scanned_drug: Dict[str, Any],
+    cand: Dict[str, Any],
+    v34_prob: float,
+    v34_tier4: bool,
+    top_shap_drivers: List[Dict[str, Any]],
+) -> np.ndarray:
+    """Build exact 24-dim Stage-2 feature vector matching `FEATURE_NAMES` in `train_v40_saudi_contextual_beast.py`."""
+    drug_a = str(scanned_drug.get("scientific_name") or scanned_drug.get("trade_name_en") or "")
+    drug_b = str(cand.get("partner_scientific") or cand.get("partner_name_en") or "")
+
+    shap_pos_sum = sum(max(0.0, float(d.get("shap_value", 0.0))) for d in top_shap_drivers)
+    shap_neg_sum = sum(min(0.0, float(d.get("shap_value", 0.0))) for d in top_shap_drivers)
+
+    sfda_b = cand.get("sfda_drug") if cand.get("has_sfda_record") else None
+
+    trade_a = _canon_meta(scanned_drug.get("trade_name_en") or drug_a)
+    trade_b = _canon_meta(cand.get("partner_name_en") or drug_b)
+    ar_a = _canon_meta(scanned_drug.get("trade_name_ar") or "")
+    ar_b = _canon_meta(cand.get("partner_name_ar") or "")
+
+    form_a = _canon_meta(scanned_drug.get("dosage_form") or "")
+    form_b = _canon_meta(cand.get("dosage_form") or "")
+    route_a = _v40_extract_route_group(scanned_drug.get("route", ""), form_a)
+    route_b = _v40_extract_route_group(cand.get("route", ""), form_b)
+
+    str_a = _v40_extract_strength_mg(scanned_drug.get("strength", ""))
+    str_b = _v40_extract_strength_mg(cand.get("strength", ""))
+    atc_a = _canon_meta(scanned_drug.get("atc_code") or "")
+    atc_b = _canon_meta((sfda_b.get("atc_code") if isinstance(sfda_b, dict) else None) or cand.get("atc_code") or "")
+
+    has_sfda_both = 1.0 if bool(cand.get("has_sfda_record")) else 0.0
+    same_form = 1.0 if (form_a and form_b and form_a == form_b) else 0.0
+    same_route = 1.0 if (route_a != "unknown" and route_a == route_b) else 0.0
+    cross_route_incompat = 1.0 if (
+        route_a != "unknown"
+        and route_b != "unknown"
+        and route_a != route_b
+        and {route_a, route_b} & {"topical_local", "ophthalmic_otic"}
+        and {route_a, route_b} & {"systemic_enteral", "parenteral"}
+    ) else 0.0
+
+    if str_a > 0 and str_b > 0:
+        strength_ratio = min(str_a, str_b) / max(str_a, str_b)
+        same_strength = 1.0 if abs(str_a - str_b) < 1e-6 else 0.0
+    else:
+        strength_ratio = 0.5
+        same_strength = 0.0
+
+    same_atc3 = 1.0 if (len(atc_a) >= 3 and len(atc_b) >= 3 and atc_a[:3] == atc_b[:3]) else 0.0
+    da_low = drug_a.lower()
+    db_low = drug_b.lower()
+    high_alert_a = 1.0 if (bool(scanned_drug.get("is_high_alert")) or any(k in da_low for k in _V40_HIGH_ALERT_TOKENS)) else 0.0
+    high_alert_b = 1.0 if (bool(cand.get("is_high_alert")) or any(k in db_low for k in _V40_HIGH_ALERT_TOKENS)) else 0.0
+    either_high_alert = max(high_alert_a, high_alert_b)
+
+    da, db = _canon_meta(drug_a), _canon_meta(drug_b)
+    sci_ratio = fuzz.ratio(da, db) / 100.0
+    sci_partial = fuzz.partial_ratio(da, db) / 100.0
+    trade_ratio = fuzz.ratio(trade_a, trade_b) / 100.0
+    trade_partial = fuzz.partial_ratio(trade_a, trade_b) / 100.0
+    ar_ratio = (fuzz.ratio(ar_a, ar_b) / 100.0) if (ar_a and ar_b) else 0.0
+
+    same_first_3 = 1.0 if da[:3] == db[:3] else 0.0
+    same_last_3 = 1.0 if da[-3:] == db[-3:] else 0.0
+    len_diff = abs(len(da) - len(db)) / max(len(da), len(db), 1)
+    trade_len_diff = abs(len(trade_a) - len(trade_b)) / max(len(trade_a), len(trade_b), 1)
+
+    v34_t4 = 1.0 if v34_tier4 else 0.0
+    return np.array(
+        [
+            v34_prob,
+            v34_t4,
+            shap_pos_sum,
+            shap_neg_sum,
+            has_sfda_both,
+            same_form,
+            same_route,
+            cross_route_incompat,
+            same_strength,
+            strength_ratio,
+            same_atc3,
+            either_high_alert,
+            sci_ratio,
+            sci_partial,
+            trade_ratio,
+            trade_partial,
+            ar_ratio,
+            same_first_3,
+            same_last_3,
+            len_diff,
+            trade_len_diff,
+            v34_prob * (1.0 - 0.5 * cross_route_incompat),
+            v34_prob * (1.0 + 0.25 * same_form + 0.25 * same_route),
+            max(v34_prob, trade_ratio),
+        ],
+        dtype=np.float32,
+    )
 
 
 def _canon_meta(val: Any) -> str:
@@ -148,6 +373,7 @@ class HybridSFDALasaMatcher:
         self.sfda_store = sfda_store or get_sfda_store()
         self.ml_engine = ml_engine or get_ml_engine()
         self.default_lasa_db_path = Path(lasa_db_path).resolve() if lasa_db_path is not None else DB_PATH
+        self.v40_booster = _get_v40_contextual_booster()
 
     def evaluate_scanned_drug(
         self,
@@ -164,6 +390,8 @@ class HybridSFDALasaMatcher:
         safe_top_k = max(1, min(int(top_k), 20))
         store = sfda_store or self.sfda_store
         ml = self.ml_engine
+        v40_booster = self.v40_booster if self.v40_booster is not None else _get_v40_contextual_booster()
+        v40_model_active = v40_booster is not None
         resolved_15k_db = Path(lasa_db_path).resolve() if lasa_db_path is not None else self.default_lasa_db_path
 
         scan_trade_en = str(scanned_drug.get("trade_name_en") or "").strip()
@@ -178,34 +406,77 @@ class HybridSFDALasaMatcher:
             or is_high_alert(scan_trade_en)
         )
 
-        # 1. Gather Saudi SFDA formulary candidates (top 8 pre-ranked by C++ RapidFuzz)
-        sfda_cands = store.get_lasa_candidates(scanned_drug, max_candidates=10)[:8]
+        # 1. Gather Saudi SFDA formulary candidates (pre-ranked by C++ RapidFuzz + guaranteed confirmed SFDA/ISMP partners)
+        sfda_cands = list(store.get_lasa_candidates(scanned_drug, max_candidates=24)[:16])
+        seen_sfda_codes = {c.get("sfda_code") for c in sfda_cands if c.get("sfda_code")}
+        confirmed_queries: List[str] = []
+        for tok in (scan_trade_norm, _primary_token(scan_trade_norm), scan_sci_norm, scan_sci_tok):
+            if tok and tok in _SFDA_CONFIRMED_PARTNERS_MAP:
+                for p in _SFDA_CONFIRMED_PARTNERS_MAP[tok]:
+                    if p not in confirmed_queries:
+                        confirmed_queries.append(p)
+        for cq in confirmed_queries:
+            for hit in store.search(cq, limit=5):
+                h_code = hit.get("sfda_code")
+                if h_code and h_code != scanned_drug.get("sfda_code") and h_code not in seen_sfda_codes:
+                    sfda_cands.append(hit)
+                    seen_sfda_codes.add(h_code)
 
-        # 2. Gather 15,000-pair LASA index candidates for BOTH scientific & trade names
+        # 2. Gather 15,000-pair LASA index candidates for BOTH scientific & trade names (+ primary tokens for salt/form variants)
         lasa_15k_hits: List[Tuple[str, int, float, bool, str, str]] = []
+        queried_15k: set[str] = set()
         if scan_sci:
+            queried_15k.add(scan_sci_norm)
             _, sci_hits = _LASA_CACHE.lookup_candidates(resolved_15k_db, scan_sci)
             for partner, tier_num, poca, tml, cat in sci_hits:
                 lasa_15k_hits.append((partner, tier_num, poca, tml, cat, "scientific"))
-        if scan_trade_en and scan_trade_norm != scan_sci_norm:
+        if scan_sci_tok and scan_sci_tok not in queried_15k:
+            queried_15k.add(scan_sci_tok)
+            _, sci_tok_hits = _LASA_CACHE.lookup_candidates(resolved_15k_db, scan_sci_tok)
+            for partner, tier_num, poca, tml, cat in sci_tok_hits:
+                lasa_15k_hits.append((partner, tier_num, poca, tml, cat, "scientific"))
+        if scan_trade_en and scan_trade_norm not in queried_15k:
+            queried_15k.add(scan_trade_norm)
             _, trade_hits = _LASA_CACHE.lookup_candidates(resolved_15k_db, scan_trade_en)
             for partner, tier_num, poca, tml, cat in trade_hits:
                 lasa_15k_hits.append((partner, tier_num, poca, tml, cat, "trade"))
+        scan_trade_tok = _primary_token(scan_trade_norm)
+        if scan_trade_tok and scan_trade_tok not in queried_15k:
+            queried_15k.add(scan_trade_tok)
+            _, trade_tok_hits = _LASA_CACHE.lookup_candidates(resolved_15k_db, scan_trade_tok)
+            for partner, tier_num, poca, tml, cat in trade_tok_hits:
+                lasa_15k_hits.append((partner, tier_num, poca, tml, cat, "trade"))
+
+        # Inject guaranteed SFDA/ISMP confirmed Tier-1 partners if absent from both SFDA search & 15K lookup
+        for cq in confirmed_queries:
+            lasa_15k_hits.append((cq.capitalize(), 1, 0.85, True, "SFDA_ISMP_CONFIRMED", "trade"))
 
         # 3. Merge candidates while strictly isolating Tier-1 & Real SFDA EN/AR from Tier-2 POCA
         merged_by_key: Dict[str, Dict[str, Any]] = {}
         sci_tok_to_key: Dict[str, str] = {}
 
+        def _is_confirmed_sfda_pair(c_tr: str, c_sc: str) -> bool:
+            s_tokens = {t for t in (scan_trade_norm, scan_trade_tok, scan_sci_norm, scan_sci_tok) if t}
+            c_tokens = {t for t in (c_tr, _primary_token(c_tr), c_sc, _primary_token(c_sc)) if t}
+            for st in s_tokens:
+                for ct in c_tokens:
+                    if st != ct and tuple(sorted((st, ct))) in _SFDA_CONFIRMED_LASA_PAIRS:
+                        return True
+            return False
+
         for sc in sfda_cands:
-            c_tr_norm = sc["trade_en_norm"]
-            c_sci_tok = _primary_token(sc["scientific_norm"])
-            if c_tr_norm == scan_trade_norm and sc["scientific_norm"] == scan_sci_norm:
+            c_tr_norm = sc.get("trade_en_norm") or normalize_english(sc.get("trade_name_en", ""))
+            c_sc_norm = sc.get("scientific_norm") or normalize_english(sc.get("scientific_name", ""))
+            c_tr_tok = _primary_token(c_tr_norm)
+            c_sci_tok = _primary_token(c_sc_norm)
+            if c_tr_norm == scan_trade_norm and c_sc_norm == scan_sci_norm:
                 continue
-            is_sfda_confirmed = (
-                tuple(sorted((scan_trade_norm, c_tr_norm))) in _SFDA_CONFIRMED_LASA_PAIRS
-                if (scan_trade_norm and c_tr_norm and scan_trade_norm != c_tr_norm)
-                else False
-            )
+            # Also exclude same-ingredient / same-brand strength or pack-size variants in 979-row SFDA DB
+            if scan_sci_norm and c_sc_norm and c_sc_norm == scan_sci_norm:
+                continue
+            if scan_trade_tok and c_tr_tok and c_tr_tok == scan_trade_tok and len(scan_trade_tok) >= 4:
+                continue
+            is_sfda_confirmed = _is_confirmed_sfda_pair(c_tr_norm, c_sc_norm)
             key = f"sfda:{c_tr_norm}"
             merged_by_key[key] = {
                 "has_sfda_record": True,
@@ -227,10 +498,9 @@ class HybridSFDALasaMatcher:
                 "catalog_category": "SFDA_ISMP_CONFIRMED" if is_sfda_confirmed else "",
                 "matched_on": "trade",
             }
-            if c_tr_norm:
-                sci_tok_to_key[c_tr_norm] = key
-            if c_sci_tok:
-                sci_tok_to_key[c_sci_tok] = key
+            for alias_tok in (c_tr_norm, c_tr_tok, c_sc_norm, c_sci_tok):
+                if alias_tok:
+                    sci_tok_to_key[alias_tok] = key
 
         for partner, tier_num, poca, tml, cat, matched_on in lasa_15k_hits:
             p_norm = normalize_english(partner)
@@ -411,26 +681,52 @@ class HybridSFDALasaMatcher:
             prelim_rows.sort(
                 key=lambda r: (
                     RISK_TIER_PRIORITY.get(r["risk_tier"], 9),
+                    0 if r["cand"]["is_tier1_confirmed"] else 1,
+                    0 if r["both_high_alert"] else (1 if r["either_high_alert"] else 2),
                     1 if r["evidence_cohort"] == "TIER_2_POCA_SCREENING" else 0,
                     -r["prob"],
                 )
             )
 
             selected = prelim_rows[:safe_top_k]
+            n_sel = len(selected)
             top_batch_indices = [r["batch_idx"] for r in selected]
             X_top = X_batch[top_batch_indices]
             # Single vectorized C++ TreeSHAP call across selected top-K collisions
             contribs_top = np.atleast_2d(np.asarray(ml.booster.predict(X_top, pred_contrib=True)))
 
-            for rank, row_info in enumerate(selected, start=1):
+            shap_drivers_per_rank: List[List[Dict[str, Any]]] = []
+            shap_bases_per_rank: List[float] = []
+            for idx_sel, row_info in enumerate(selected):
                 b_idx = row_info["batch_idx"]
+                contrib_vec = contribs_top[idx_sel]
+                shap_vals = contrib_vec[:-1]
+                shap_bases_per_rank.append(float(contrib_vec[-1]))
+                shap_drivers_per_rank.append(ml._format_top_shap(shap_vals, X_batch[b_idx], top_k=5))
+
+            # Stage-2 V4.0 Saudi Contextual Booster: single vectorized LightGBM call (< 1 ms), graceful V3.4 fallback
+            if v40_booster is not None and n_sel > 0:
+                X_v40 = np.zeros((n_sel, len(V40_FEATURE_NAMES)), dtype=np.float32)
+                for idx_sel, row_info in enumerate(selected):
+                    X_v40[idx_sel] = _build_v40_contextual_row(
+                        scanned_drug=scanned_drug,
+                        cand=row_info["cand"],
+                        v34_prob=row_info["prob"],
+                        v34_tier4=bool(row_info["tier4_hard_stop"]),
+                        top_shap_drivers=shap_drivers_per_rank[idx_sel],
+                    )
+                v40_preds = np.clip(np.asarray(v40_booster.predict(X_v40)).ravel(), 0.0, 1.0)
+                v40_scores = [float(s) for s in v40_preds]
+            else:
+                v40_scores = [float(r["prob"]) for r in selected]
+
+            for rank, row_info in enumerate(selected, start=1):
                 cand = row_info["cand"]
                 q_en, c_en, q_ar, c_ar = row_info["eval_pair"]
 
-                contrib_vec = contribs_top[rank - 1]
-                shap_vals = contrib_vec[:-1]
-                shap_base = float(contrib_vec[-1])
-                top_shap_drivers = ml._format_top_shap(shap_vals, X_batch[b_idx], top_k=5)
+                shap_base = shap_bases_per_rank[rank - 1]
+                top_shap_drivers = shap_drivers_per_rank[rank - 1]
+                v40_score = round(v40_scores[rank - 1], 6)
 
                 tall_man = generate_tall_man_pair(q_en, c_en)
                 if q_ar and c_ar:
@@ -457,6 +753,8 @@ class HybridSFDALasaMatcher:
                         "high_alert_class": cand["high_alert_class"],
                         "calibrated_probability": round(row_info["prob"], 6),
                         "calibrated_probability_pct": round(row_info["prob"] * 100.0, 2),
+                        "v40_contextual_score": v40_score,
+                        "v40_model_active": v40_model_active,
                         "risk_tier": row_info["risk_tier"],
                         "poca_tier": row_info["poca_tier"],
                         "evidence_cohort": row_info["evidence_cohort"],
@@ -522,6 +820,10 @@ class HybridSFDALasaMatcher:
         tier2_poca_count = sum(1 for m in lasa_matches if m["evidence_cohort"] == "TIER_2_POCA_SCREENING")
         inference_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
+        top_v40_contextual_score = (
+            float(lasa_matches[0]["v40_contextual_score"]) if lasa_matches else 0.0
+        )
+
         return {
             "scanned_drug": {
                 "sfda_code": scanned_drug["sfda_code"],
@@ -537,6 +839,8 @@ class HybridSFDALasaMatcher:
             },
             "tier4_hard_stop": overall_hard_stop,
             "highest_risk_tier": highest_risk_tier,
+            "v40_model_active": v40_model_active,
+            "v40_contextual_score": top_v40_contextual_score,
             "clinical_alert_en": clinical_alert_en,
             "clinical_alert_ar": clinical_alert_ar,
             "lasa_matches": lasa_matches,

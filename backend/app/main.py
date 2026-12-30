@@ -21,6 +21,7 @@ from app.db.demo_seed import seed_demo_db
 from app.engine.pipeline import SafeDoseEngine
 from app.routes.cds_hooks import router as cds_hooks_v2_router, warm_cds_lasa_index
 from app.routers import (
+    alert_fatigue_v3,
     analysis,
     auth_demo,
     barcode_v3,
@@ -168,6 +169,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.include_router(governance.router)
     app.include_router(ml_v3.router)
     app.include_router(barcode_v3.router)
+    app.include_router(alert_fatigue_v3.router)
 
     # Single-port SPA serving when frontend/dist exists (registered AFTER /api routes).
     assets_dir = FRONTEND_DIST_DIR / "assets"
