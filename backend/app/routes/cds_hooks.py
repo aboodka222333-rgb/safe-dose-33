@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -65,10 +66,41 @@ CDS_OVERRIDE_REASONS: List[Dict[str, str]] = [
 ]
 
 _STRENGTH_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|kg|ml|l|iu|units?|meq|%)"
-    r"(?:\s*/\s*\d*(?:\.\d+)?\s*(?:ml|l|mg|g|hr|h))?\b",
+    r"(?<!\w)\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|kg|ml|l|iu|units?|meq|%)"
+    r"(?:\s*/\s*\d*(?:\.\d+)?\s*(?:mg|mcg|ug|g|kg|ml|l|iu|units?|meq|hr|h))?(?!\w)",
     re.IGNORECASE,
 )
+_STANDALONE_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_PUNCT_RE = re.compile(r"[^a-z0-9\s]+")
+_WS_RE = re.compile(r"\s+")
+_BASE_STOPWORDS_RE = re.compile(
+    r"\b(?:"
+    r"oral|iv|intravenous|im|intramuscular|sc|sq|subcutaneous|topical|ophthalmic|"
+    r"otic|nasal|inhalation|inhaled|rectal|vaginal|transdermal|sublingual|buccal|"
+    r"po|pr|sl|tablet|tablets|tab|capsule|capsules|cap|injection|injectable|"
+    r"solution|suspension|syrup|elixir|cream|ointment|gel|lotion|patch|drops|"
+    r"spray|powder|suppository|vial|ampoule|syringe|prefilled|extended|delayed|"
+    r"release|er|xr|sr|cr|dr|chewable|coated|film|odt|disintegrating|pill|pills"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@lru_cache(maxsize=32768)
+def extract_base_generic_name(raw_name: str) -> str:
+    """
+    Normalize a raw medication display string to its lowercase base generic name by
+    stripping dosage/strength patterns, standalone numbers, punctuation, and route/form stop-words.
+    """
+    if not raw_name:
+        return ""
+    text = raw_name.lower().replace("_", " ")
+    text = _STRENGTH_RE.sub(" ", text)
+    text = _STANDALONE_NUM_RE.sub(" ", text)
+    text = _PUNCT_RE.sub(" ", text)
+    text = _STANDALONE_NUM_RE.sub(" ", text)
+    text = _BASE_STOPWORDS_RE.sub(" ", text)
+    return _WS_RE.sub(" ", text).strip()
 _FORM_RE = re.compile(
     r"\b(?:injectable\s+solution|oral\s+tablet|oral\s+capsule|oral\s+solution|"
     r"oral\s+suspension|chewable\s+tablet|extended[- ]release\s+tablet|"
@@ -160,21 +192,29 @@ class _CdsLasaLookupCache:
                 drug_b = str(r["drug_b"]).strip()
                 norm_a = str(r["drug_a_normalized"]).strip().lower()
                 norm_b = str(r["drug_b_normalized"]).strip().lower()
+                base_a = extract_base_generic_name(drug_a) or extract_base_generic_name(norm_a)
+                base_b = extract_base_generic_name(drug_b) or extract_base_generic_name(norm_b)
                 tier_num = 1 if str(r["evidence_tier"]).startswith("Tier 1") else 2
                 poca = float(r["poca_combined_score"] or 0.0)
                 tml = bool(r["tall_man_listed"])
                 cat = str(r["category"] or "")
 
-                if norm_a and norm_b and norm_a != norm_b:
-                    raw_buckets[norm_a].append((drug_b, tier_num, poca, tml, cat))
-                    raw_buckets[norm_b].append((drug_a, tier_num, poca, tml, cat))
+                if base_a and base_b and base_a != base_b:
+                    if norm_a:
+                        raw_buckets[norm_a].append((drug_b, tier_num, poca, tml, cat))
+                    if base_a != norm_a:
+                        raw_buckets[base_a].append((drug_b, tier_num, poca, tml, cat))
+                    if norm_b:
+                        raw_buckets[norm_b].append((drug_a, tier_num, poca, tml, cat))
+                    if base_b != norm_b:
+                        raw_buckets[base_b].append((drug_a, tier_num, poca, tml, cat))
 
                 rxcui_a = str(r["rxcui_a"] or "").strip()
                 rxcui_b = str(r["rxcui_b"] or "").strip()
-                if rxcui_a and norm_a:
-                    rxcui_map[rxcui_a] = norm_a
-                if rxcui_b and norm_b:
-                    rxcui_map[rxcui_b] = norm_b
+                if rxcui_a and (base_a or norm_a):
+                    rxcui_map[rxcui_a] = base_a or norm_a
+                if rxcui_b and (base_b or norm_b):
+                    rxcui_map[rxcui_b] = base_b or norm_b
 
             ha_memo: Dict[str, bool] = {}
 
@@ -188,13 +228,25 @@ class _CdsLasaLookupCache:
 
             compact_index: Dict[str, List[CandidateTuple]] = {}
             for norm_key, cands in raw_buckets.items():
-                # Deduplicate partners keeping highest priority (Tier-1 + High-Alert first, then Tier-1, then POCA)
+                key_base = extract_base_generic_name(norm_key)
+                # Deduplicate partners by base generic name keeping highest priority (Tier-1 + High-Alert, Tier-1, POCA)
                 dedup: Dict[str, CandidateTuple] = {}
                 for cand in cands:
-                    p_key = cand[0].strip().lower()
-                    prev = dedup.get(p_key)
-                    if prev is None or (cand[1] < prev[1]) or (cand[1] == prev[1] and cand[2] > prev[2]):
-                        dedup[p_key] = cand
+                    p_base = extract_base_generic_name(cand[0])
+                    if not p_base or (key_base and p_base == key_base):
+                        continue
+                    prev = dedup.get(p_base)
+                    if prev is None:
+                        dedup[p_base] = cand
+                    else:
+                        cand_clean = cand[0].strip().lower() == p_base
+                        prev_clean = prev[0].strip().lower() == p_base
+                        if (
+                            (cand[1] < prev[1])
+                            or (cand[1] == prev[1] and cand[2] > prev[2])
+                            or (cand[1] == prev[1] and cand[2] == prev[2] and cand_clean and not prev_clean)
+                        ):
+                            dedup[p_base] = cand
 
                 ranked = sorted(
                     dedup.values(),
@@ -219,22 +271,25 @@ class _CdsLasaLookupCache:
     ) -> Tuple[str, List[CandidateTuple]]:
         """Return (clean_core_name, top_candidates) in O(1) time."""
         self.ensure_loaded(db_path)
+        base_incoming = extract_base_generic_name(raw_drug_name)
         core = strip_strength_and_form(raw_drug_name).strip()
         if not core:
             core = raw_drug_name.strip()
-        norm_full = re.sub(r"\s+", " ", core.lower()).strip()
+        norm_full = re.sub(r"\s+", " ", (base_incoming or core).lower()).strip()
 
         keys_to_try: List[str] = []
-        if norm_full:
+        if base_incoming:
+            keys_to_try.append(base_incoming)
+        if norm_full and norm_full not in keys_to_try:
             keys_to_try.append(norm_full)
 
         # Strip pharmaceutical salt words if multi-token (e.g. "vinblastine sulfate" -> "vinblastine")
         tokens = [t for t in re.split(r"[\s/\-,()]+", norm_full) if t]
         non_salt = [t for t in tokens if t not in _SALT_TOKENS]
+        non_salt_str = " ".join(non_salt) if non_salt else ""
         if non_salt:
-            salt_stripped = " ".join(non_salt)
-            if salt_stripped not in keys_to_try:
-                keys_to_try.append(salt_stripped)
+            if non_salt_str not in keys_to_try:
+                keys_to_try.append(non_salt_str)
             first_tok = non_salt[0]
             if len(first_tok) >= 5 and first_tok not in _GENERIC_PREFIX_STOP and first_tok not in keys_to_try:
                 keys_to_try.append(first_tok)
@@ -245,17 +300,24 @@ class _CdsLasaLookupCache:
                 keys_to_try.append(rx_norm)
 
         merged: List[CandidateTuple] = []
-        seen_partners = set()
-        resolved_core = non_salt[0].capitalize() if len(non_salt) == 1 else (core or raw_drug_name)
+        seen_partner_bases = set()
+        if len(non_salt) == 1:
+            resolved_core = non_salt[0].capitalize()
+        elif base_incoming:
+            resolved_core = base_incoming.title()
+        else:
+            resolved_core = core or raw_drug_name
 
         for k in keys_to_try:
             for cand in self._by_drug.get(k, ()):
-                p_low = cand[0].strip().lower()
-                if p_low == norm_full or (non_salt and p_low == " ".join(non_salt)):
+                base_cand = extract_base_generic_name(cand[0])
+                if not base_cand:
                     continue
-                if p_low in seen_partners:
+                if base_cand == base_incoming or base_cand == norm_full or (non_salt_str and base_cand == non_salt_str):
                     continue
-                seen_partners.add(p_low)
+                if base_cand in seen_partner_bases:
+                    continue
+                seen_partner_bases.add(base_cand)
                 merged.append(cand)
                 if len(merged) >= 3:
                     return resolved_core, merged
@@ -372,6 +434,36 @@ def _index_medications_from_bundle(entries: List[Any]) -> Dict[str, Dict[str, An
     return med_map
 
 
+def _clean_ucum_text(raw: Any) -> str:
+    """Strip UCUM curly braces '{}' and collapse whitespace (e.g., '1 {pill}' -> '1 pill')."""
+    if raw is None:
+        return ""
+    return _WS_RE.sub(" ", re.sub(r"[{}]+", " ", str(raw))).strip()
+
+
+def _format_qty_value(val: Any) -> str:
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
+def _collect_concept_displays(concept: Any) -> List[str]:
+    if not isinstance(concept, dict):
+        return []
+    texts: List[str] = []
+    t = str(concept.get("text") or "").strip()
+    if t:
+        texts.append(t)
+    codings = concept.get("coding")
+    if isinstance(codings, list):
+        for c in codings:
+            if isinstance(c, dict):
+                d = str(c.get("display") or "").strip()
+                if d and d not in texts:
+                    texts.append(d)
+    return texts
+
+
 def _parse_medication_request(
     res: Dict[str, Any],
     bundle_meds: Dict[str, Dict[str, Any]],
@@ -392,42 +484,76 @@ def _parse_medication_request(
     drug_name = ""
     rxcui = ""
     strength = ""
+    ingredient_strength = ""
     dosage_form = ""
     route = ""
+    display_candidates: List[str] = []
 
     # 1. medicationCodeableConcept
     if "medicationCodeableConcept" in res:
-        drug_name, rxcui = _extract_codeable_text(res.get("medicationCodeableConcept"))
+        cc = res.get("medicationCodeableConcept")
+        drug_name, rxcui = _extract_codeable_text(cc)
+        display_candidates.extend(_collect_concept_displays(cc))
 
     # 2. medicationReference -> contained or bundle Medication, or reference.display
-    if not drug_name and isinstance(res.get("medicationReference"), dict):
+    if isinstance(res.get("medicationReference"), dict):
         med_ref = res["medicationReference"]
         ref_key = str(med_ref.get("reference") or "").strip()
         med_obj = contained_meds.get(ref_key) or contained_meds.get(ref_key.lstrip("#"))
         if isinstance(med_obj, dict):
-            drug_name, rxcui = _extract_codeable_text(med_obj.get("code"))
+            ref_drug_name, ref_rxcui = _extract_codeable_text(med_obj.get("code"))
+            if not drug_name:
+                drug_name = ref_drug_name
+            if not rxcui:
+                rxcui = ref_rxcui
+            for disp in _collect_concept_displays(med_obj.get("code")):
+                if disp not in display_candidates:
+                    display_candidates.append(disp)
             form_txt, _ = _extract_codeable_text(med_obj.get("form"))
-            if form_txt:
-                dosage_form = form_txt
+            if form_txt and not dosage_form:
+                dosage_form = _clean_ucum_text(form_txt)
             for ing in med_obj.get("ingredient") or []:
                 if isinstance(ing, dict) and isinstance(ing.get("strength"), dict):
                     num = ing["strength"].get("numerator") or {}
                     den = ing["strength"].get("denominator") or {}
                     if isinstance(num, dict) and num.get("value") is not None:
-                        s_val = f"{num.get('value')} {num.get('unit') or num.get('code') or ''}".strip()
-                        if isinstance(den, dict) and den.get("value") not in (None, 1):
-                            d_val = f"{den.get('value')} {den.get('unit') or den.get('code') or ''}".strip()
-                            s_val = f"{s_val}/{d_val}"
-                        strength = s_val
+                        num_unit = _clean_ucum_text(num.get("unit") or num.get("code") or "")
+                        s_val = f"{_format_qty_value(num.get('value'))} {num_unit}".strip()
+                        if isinstance(den, dict) and den.get("value") is not None:
+                            den_val = den.get("value")
+                            den_unit = _clean_ucum_text(den.get("unit") or den.get("code") or "")
+                            if den_val not in (1, 1.0):
+                                d_val = f"{_format_qty_value(den_val)} {den_unit}".strip()
+                                s_val = f"{s_val}/{d_val}"
+                            elif den_unit.lower() in {"ml", "l", "mg", "g", "kg", "hr", "h"}:
+                                s_val = f"{s_val}/{den_unit}"
+                        ingredient_strength = s_val
                         break
+        ref_disp = str(med_ref.get("display") or "").strip()
+        if ref_disp and ref_disp not in display_candidates:
+            display_candidates.append(ref_disp)
         if not drug_name:
-            drug_name = str(med_ref.get("display") or "").strip()
+            drug_name = ref_disp
 
     if not drug_name:
         return None
 
-    # 3. dosageInstruction (strength/doseQuantity, route, free-text sig)
+    drug_name = _clean_ucum_text(drug_name)
+    if drug_name not in display_candidates:
+        display_candidates.insert(0, drug_name)
+
+    # 3. Prefer clinical strength from medication display text / Medication.ingredient BEFORE dosageInstruction
+    for disp in display_candidates:
+        m_s = _STRENGTH_RE.search(disp)
+        if m_s:
+            strength = _clean_ucum_text(m_s.group(0))
+            break
+    if not strength and ingredient_strength:
+        strength = _clean_ucum_text(ingredient_strength)
+
+    # 4. dosageInstruction (route, sig regex, and doseQuantity fallback with UCUM brace stripping)
     dosage_list = res.get("dosageInstruction")
+    dose_qty_fallback = ""
     if isinstance(dosage_list, list):
         for d_inst in dosage_list:
             if not isinstance(d_inst, dict):
@@ -435,50 +561,50 @@ def _parse_medication_request(
             if not route and isinstance(d_inst.get("route"), dict):
                 route_txt, _ = _extract_codeable_text(d_inst.get("route"))
                 if route_txt:
-                    route = route_txt
-            if not strength and isinstance(d_inst.get("doseAndRate"), list):
-                for dr in d_inst["doseAndRate"]:
-                    if isinstance(dr, dict) and isinstance(dr.get("doseQuantity"), dict):
-                        dq = dr["doseQuantity"]
-                        if dq.get("value") is not None:
-                            strength = f"{dq.get('value')} {dq.get('unit') or dq.get('code') or ''}".strip()
-                            break
-            sig_text = str(d_inst.get("text") or "").strip()
+                    route = _clean_ucum_text(route_txt)
+            sig_text = _clean_ucum_text(d_inst.get("text") or "")
             if sig_text:
                 if not strength:
                     m_s = _STRENGTH_RE.search(sig_text)
                     if m_s:
-                        strength = m_s.group(0).strip()
+                        strength = _clean_ucum_text(m_s.group(0))
                 if not route:
                     m_r = _ROUTE_RE.search(sig_text)
                     if m_r:
-                        route = m_r.group(0).strip()
+                        route = _clean_ucum_text(m_r.group(0))
                 if not dosage_form:
                     m_f = _FORM_RE.search(sig_text)
                     if m_f:
-                        dosage_form = m_f.group(0).strip()
+                        dosage_form = _clean_ucum_text(m_f.group(0))
+            if not strength and not dose_qty_fallback and isinstance(d_inst.get("doseAndRate"), list):
+                for dr in d_inst["doseAndRate"]:
+                    if isinstance(dr, dict) and isinstance(dr.get("doseQuantity"), dict):
+                        dq = dr["doseQuantity"]
+                        if dq.get("value") is not None:
+                            dq_unit = _clean_ucum_text(dq.get("unit") or dq.get("code") or "")
+                            dose_qty_fallback = f"{_format_qty_value(dq.get('value'))} {dq_unit}".strip()
+                            break
 
-    # 4. Fallback regex extraction from full medication display string
-    if not strength:
-        m_s = _STRENGTH_RE.search(drug_name)
-        if m_s:
-            strength = m_s.group(0).strip()
+    if not strength and dose_qty_fallback:
+        strength = _clean_ucum_text(dose_qty_fallback)
+
+    # 5. Fallback form & route extraction from full medication display string
     if not dosage_form:
         m_f = _FORM_RE.search(drug_name)
         if m_f:
-            dosage_form = m_f.group(0).strip()
+            dosage_form = _clean_ucum_text(m_f.group(0))
     if not route:
         m_r = _ROUTE_RE.search(drug_name)
         if m_r:
-            route = m_r.group(0).strip()
+            route = _clean_ucum_text(m_r.group(0))
 
     return ExtractedFhirOrder(
         resource_id=res_id,
         drug_name=drug_name,
         rxcui=rxcui,
-        strength=strength,
-        dosage_form=dosage_form,
-        route=route,
+        strength=_clean_ucum_text(strength),
+        dosage_form=_clean_ucum_text(dosage_form),
+        route=_clean_ucum_text(route),
     )
 
 
@@ -653,8 +779,8 @@ def _build_cds_card(
 
     return CDSCard(
         uuid=str(uuid.uuid4()),
-        summary=_clamp_summary(raw_summary, 140),
-        detail=detail_md,
+        summary=_clamp_summary(_clean_ucum_text(raw_summary), 140),
+        detail=detail_md.replace("{", "").replace("}", ""),
         indicator=indicator,
         source=CDSSource(**CDS_SOURCE_METADATA),
         overrideReasons=override_reasons,
@@ -682,24 +808,29 @@ def _evaluate_cds_lasa_request(
     cards: List[CDSCard] = []
 
     for order in target_orders:
+        base_incoming = extract_base_generic_name(order.drug_name)
         core_name, db_candidates = _LASA_CACHE.lookup_candidates(
             db_path=db_path,
             raw_drug_name=order.drug_name,
             rxcui=order.rxcui,
         )
+        if not base_incoming:
+            base_incoming = extract_base_generic_name(core_name)
         ordered_is_ha = bool(is_high_alert(core_name) or is_high_alert(order.drug_name))
 
         # Also check live cross-order collisions inside the patient's active/draft FHIR profile
         candidate_list: List[CandidateTuple] = list(db_candidates)
-        core_low = core_name.lower()
-        existing_partners = {c[0].lower() for c in candidate_list}
+        existing_partner_bases = {
+            extract_base_generic_name(c[0]) for c in candidate_list if extract_base_generic_name(c[0])
+        }
         for other in all_orders:
-            other_core = strip_strength_and_form(other.drug_name).strip() or other.drug_name.strip()
-            other_low = other_core.lower()
-            if other_low and other_low != core_low and other_low not in existing_partners:
-                if fuzz.ratio(core_low, other_low) >= 58.0:
-                    candidate_list.insert(0, (other_core, 1, 0.80, False, "Profile-Collision"))
-                    existing_partners.add(other_low)
+            base_other = extract_base_generic_name(other.drug_name)
+            if not base_other or base_other == base_incoming or base_other in existing_partner_bases:
+                continue
+            if base_incoming and fuzz.ratio(base_incoming, base_other) >= 58.0:
+                other_core = base_other.title()
+                candidate_list.insert(0, (other_core, 1, 0.80, False, "Profile-Collision"))
+                existing_partner_bases.add(base_other)
 
         if not candidate_list:
             continue
@@ -709,12 +840,17 @@ def _evaluate_cds_lasa_request(
 
         screened = 0
         for partner_name, tier_num, db_poca, _tml, _cat in candidate_list:
+            base_candidate = extract_base_generic_name(partner_name)
+            if not base_candidate or base_incoming == base_candidate:
+                continue
+
             partner_is_ha = bool(is_high_alert(partner_name))
             # Fast zero-fatigue pre-gate: skip low-POCA non-high-alert Tier-2 pairs (< 0.05ms path)
             if tier_num == 2 and not ordered_is_ha and not partner_is_ha and db_poca < 0.68:
                 continue
 
-            pred = ml_engine.predict_pair(drug_a=core_name, drug_b=partner_name)
+            partner_for_ml = base_candidate if _BASE_STOPWORDS_RE.search(partner_name) else partner_name
+            pred = ml_engine.predict_pair(drug_a=core_name, drug_b=partner_for_ml)
             screened += 1
 
             indicator = _classify_cds_indicator(

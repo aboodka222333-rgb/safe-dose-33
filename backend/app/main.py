@@ -23,6 +23,7 @@ from app.routes.cds_hooks import router as cds_hooks_v2_router, warm_cds_lasa_in
 from app.routers import (
     analysis,
     auth_demo,
+    barcode_v3,
     cds_hooks,
     clinical_protected,
     external,
@@ -40,6 +41,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from scripts.import_15k_lasa import ensure_15k_lasa_imported
+from scripts.ingest_sfda_formulary import ensure_sfda_db_seeded
 from ml.ml_engine import get_ml_engine
 
 audit_logger = logging.getLogger("safedose.zero_retention")
@@ -65,6 +67,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
         app.state.demo_seed_info = demo_info
         app.state.engine = SafeDoseEngine()
         app.state.ml_v34 = get_ml_engine()
+        app.state.sfda_seed_info = ensure_sfda_db_seeded()
         warm_cds_lasa_index(resolved_db)
         yield
 
@@ -164,6 +167,7 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.include_router(osce.router)
     app.include_router(governance.router)
     app.include_router(ml_v3.router)
+    app.include_router(barcode_v3.router)
 
     # Single-port SPA serving when frontend/dist exists (registered AFTER /api routes).
     assets_dir = FRONTEND_DIST_DIR / "assets"
