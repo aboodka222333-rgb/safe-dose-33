@@ -128,6 +128,10 @@ class BarcodeLasaMatch(BaseModel):
     tall_man_pair: Dict[str, Any]
     shap_base_value: float
     top_shap_drivers: List[ShapDriverItem]
+    model_version: Optional[str] = None
+    shap_groups: Optional[Dict[str, float]] = None
+    arabic_translit_a: Optional[str] = None
+    arabic_translit_b: Optional[str] = None
     guidance_en: str
     guidance_ar: str
     intervention_level: InterventionLevel = "INTERRUPTIVE"
@@ -146,6 +150,7 @@ class BarcodeCheckResponse(BaseModel):
     scanned_drug: SFDADrugSummary
     tier4_hard_stop: bool
     highest_risk_tier: RiskTierLiteral
+    model_version: Optional[str] = None
     v40_model_active: bool = False
     v40_contextual_score: Optional[float] = None
     clinical_alert_en: str

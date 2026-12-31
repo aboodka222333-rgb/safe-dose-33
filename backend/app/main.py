@@ -1,6 +1,7 @@
 """FastAPI entry point for Safe-Dose 3.4 — Unified Consumer, Clinical, Enterprise & Dev CDSS."""
 from __future__ import annotations
 
+import io
 import logging
 import sys
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from scalar_fastapi import get_scalar_api_reference
 
@@ -45,6 +46,54 @@ if str(BACKEND_DIR) not in sys.path:
 from scripts.import_15k_lasa import ensure_15k_lasa_imported
 from scripts.ingest_sfda_formulary import ensure_sfda_db_seeded
 from ml.ml_engine import get_ml_engine
+from prescription_shield_engine import analyze_prescription
+from shelf_optimizer_engine import build_cbahi_shelf_excel, optimize_formulary_shelves
+from verbal_order_engine import screen_verbal_order
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, List, Literal, Optional
+
+
+class ShieldMedicationLine(BaseModel):
+    """Zero-PII medication line (no patient identifiers accepted)."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+    dose: str = Field(default="", max_length=120)
+    frequency: str = Field(default="", max_length=120)
+    route: str = Field(default="", max_length=120)
+
+
+class ShieldPatientContext(BaseModel):
+    """Anonymized clinical biometrics only."""
+
+    model_config = ConfigDict(extra="forbid")
+    age_years: Optional[float] = Field(default=None, ge=0, le=120)
+    weight_kg: Optional[float] = Field(default=None, ge=0.3, le=400)
+    serum_creatinine_mg_dl: Optional[float] = Field(default=None, ge=0.1, le=30)
+    sex: Optional[Literal["M", "F"]] = None
+    pregnant: bool = False
+
+
+class PrescriptionShieldRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    medications: List[ShieldMedicationLine] = Field(min_length=2, max_length=15)
+    patient_context: Optional[ShieldPatientContext] = None
+
+class ShelfOptimizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hospital_name: str = Field(default="", max_length=160)
+    drugs: List[str] = Field(min_length=2, max_length=2000)
+    threshold: float = Field(default=0.65, ge=0.05, le=0.99)
+
+
+class VerbalOrderScreenRequest(BaseModel):
+    """Zero-PII spoken or transcribed verbal medication order screening request (CBAHI MM.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+    spoken_text: str = Field(min_length=1, max_length=160)
+    language: str = Field(default="ar-SA", min_length=2, max_length=16)
+    top_k: int = Field(default=5, ge=1, le=15)
+
 
 audit_logger = logging.getLogger("safedose.zero_retention")
 
@@ -172,6 +221,51 @@ def create_app(db_path: Path | None = None, demo_db_path: Path | None = None) ->
     app.include_router(barcode_v3.router)
     app.include_router(alert_fatigue_v3.router)
     app.include_router(cbahi_v4.router)
+
+    @app.post("/api/v5/prescription/analyze", tags=["Prescription Shield V5.0"])
+    def prescription_shield_analyze(body: PrescriptionShieldRequest) -> Dict[str, Any]:
+        """Full-order multi-drug safety analysis (Zero-PII, nothing persisted)."""
+        payload = body.model_dump(exclude_none=True)
+        try:
+            return analyze_prescription(payload, get_ml_engine())
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _run_shelf_optimizer(body: ShelfOptimizeRequest) -> Dict[str, Any]:
+        try:
+            return optimize_formulary_shelves(
+                body.drugs, body.hospital_name, get_ml_engine(), threshold=body.threshold
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v5/formulary/shelf-optimize", tags=["Shelf Optimizer V5.0"])
+    def formulary_shelf_optimize(body: ShelfOptimizeRequest) -> Dict[str, Any]:
+        """Formulary shelf-separation plan: V5.0 LASA collisions, adjacency traps, zones, Tall-Man."""
+        return _run_shelf_optimizer(body)
+
+    @app.post("/api/v5/formulary/cbahi-pack/excel", tags=["Shelf Optimizer V5.0"])
+    def formulary_cbahi_pack_excel(body: ShelfOptimizeRequest) -> StreamingResponse:
+        """Styled 3-sheet CBAHI MM.62 workbook for the shelf-separation plan."""
+        data = build_cbahi_shelf_excel(_run_shelf_optimizer(body))
+        return StreamingResponse(
+            io.BytesIO(data),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="SafeDose_CBAHI_Shelf_Plan.xlsx"'},
+        )
+
+    @app.post("/api/v5/verbal-order/screen", tags=["Verbal Order Voice Shield V5.0 (CBAHI MM.5)"])
+    def verbal_order_screen_v5(body: VerbalOrderScreenRequest) -> Dict[str, Any]:
+        """Arabic-English phonetic verbal-order LASA screener & CBAHI MM.5 read-back checklist (Zero-PII)."""
+        try:
+            return screen_verbal_order(
+                spoken_text=body.spoken_text,
+                language=body.language,
+                ml_engine=get_ml_engine(),
+                top_k=body.top_k,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # Single-port SPA serving when frontend/dist exists (registered AFTER /api routes).
     assets_dir = FRONTEND_DIST_DIR / "assets"

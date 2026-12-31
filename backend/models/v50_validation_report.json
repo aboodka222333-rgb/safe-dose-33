@@ -1,0 +1,125 @@
+{
+  "model_version": "v5.0-deep-bilingual-arabic-sfda",
+  "gpu_device": "NVIDIA GeForce RTX 4060",
+  "validation_protocol": "10-Fold Positive-Graph Connected-Components Drug-Disjoint CV (100% Nested Calibration & Blending, 0 Drug Overlap)",
+  "dataset": {
+    "tier1_gold_positives": 1140,
+    "hard_and_random_negatives": 2280,
+    "total_pairs": 3420,
+    "student_features": 56,
+    "teacher_features": 60
+  },
+  "teachers_oof": {
+    "lgb": {
+      "roc_auc": 0.93271,
+      "pr_auc": 0.87182
+    },
+    "xgb": {
+      "roc_auc": 0.92605,
+      "pr_auc": 0.84486
+    },
+    "cat": {
+      "roc_auc": 0.9321,
+      "pr_auc": 0.86852
+    },
+    "siamese_bigru": {
+      "roc_auc": 0.92208,
+      "pr_auc": 0.85006
+    },
+    "resnet_swiglu": {
+      "roc_auc": 0.92829,
+      "pr_auc": 0.86633
+    }
+  },
+  "nested_ensemble_oof": {
+    "mean_weights": {
+      "lgb": 0.4857,
+      "xgb": 0.0,
+      "cat": 0.4948,
+      "siamese_bigru": 0.0,
+      "resnet_swiglu": 0.0195
+    },
+    "roc_auc": 0.93377,
+    "pr_auc": 0.87414,
+    "mcc": 0.716,
+    "brier": 0.0951
+  },
+  "distilled_student_nested_oof": {
+    "roc_auc": 0.93099,
+    "roc_auc_ci95": [
+      0.9217,
+      0.9404
+    ],
+    "pr_auc": 0.86651,
+    "mcc_at_05": 0.7043,
+    "best_mcc": 0.7178,
+    "best_threshold": 0.51,
+    "brier": 0.09496,
+    "model_size_kb": 1061.3,
+    "inference_latency_ms": 0.0531,
+    "arabic_phonetic_gain_share_pct": 34.82
+  },
+  "top_15_features": [
+    {
+      "feature": "en_jaro_winkler",
+      "gain_pct": 31.7
+    },
+    {
+      "feature": "ar_jaro_winkler",
+      "gain_pct": 22.17
+    },
+    {
+      "feature": "en_prefix_match",
+      "gain_pct": 14.8
+    },
+    {
+      "feature": "en_suffix_match",
+      "gain_pct": 9.6
+    },
+    {
+      "feature": "ar_first_phoneme_match",
+      "gain_pct": 4.35
+    },
+    {
+      "feature": "en_trigram_jaccard",
+      "gain_pct": 2.14
+    },
+    {
+      "feature": "ar_cons_bigram_sim",
+      "gain_pct": 1.74
+    },
+    {
+      "feature": "en_ar_phonetic_harmonic",
+      "gain_pct": 1.39
+    },
+    {
+      "feature": "en_ratio",
+      "gain_pct": 1.13
+    },
+    {
+      "feature": "en_bi_sim",
+      "gain_pct": 0.9
+    },
+    {
+      "feature": "ar_soundex_match",
+      "gain_pct": 0.87
+    },
+    {
+      "feature": "en_4gram_jaccard",
+      "gain_pct": 0.83
+    },
+    {
+      "feature": "ar_trigram_jaccard",
+      "gain_pct": 0.77
+    },
+    {
+      "feature": "en_lcs_ratio",
+      "gain_pct": 0.69
+    },
+    {
+      "feature": "en_first_char_match",
+      "gain_pct": 0.68
+    }
+  ],
+  "training_minutes": 30.17
+}

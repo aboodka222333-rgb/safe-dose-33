@@ -737,54 +737,59 @@ class HybridSFDALasaMatcher:
                 same_form = _same_dosage_form(scanned_drug.get("dosage_form"), cand["dosage_form"])
                 same_rt = _same_route(scanned_drug.get("route"), cand["route"])
                 same_str = _same_strength(scanned_drug.get("strength"), cand["strength"])
+                v50_info = ml.explain_v50_pair(q_en, c_en, q_ar, c_ar)
 
-                lasa_matches.append(
-                    {
-                        "rank": rank,
-                        "confusable_drug_en": cand["partner_name_en"],
-                        "confusable_drug_ar": cand["partner_name_ar"],
-                        "scientific_name": cand["partner_scientific"],
-                        "sfda_code": cand["sfda_code"],
-                        "gtin": cand["gtin"],
-                        "strength": cand["strength"],
-                        "dosage_form": cand["dosage_form"],
-                        "route": cand["route"],
-                        "is_high_alert": cand["is_high_alert"],
-                        "high_alert_class": cand["high_alert_class"],
-                        "calibrated_probability": round(row_info["prob"], 6),
-                        "calibrated_probability_pct": round(row_info["prob"] * 100.0, 2),
-                        "v40_contextual_score": v40_score,
-                        "v40_model_active": v40_model_active,
-                        "risk_tier": row_info["risk_tier"],
-                        "poca_tier": row_info["poca_tier"],
-                        "evidence_cohort": row_info["evidence_cohort"],
-                        "source_origin": row_info["source_origin"],
-                        "tier4_hard_stop": row_info["tier4_hard_stop"],
-                        "clinical_action": row_info["clinical_action"],
-                        "either_high_alert": row_info["either_high_alert"],
-                        "both_high_alert": row_info["both_high_alert"],
+                match_item: Dict[str, Any] = {
+                    "rank": rank,
+                    "confusable_drug_en": cand["partner_name_en"],
+                    "confusable_drug_ar": cand["partner_name_ar"],
+                    "scientific_name": cand["partner_scientific"],
+                    "sfda_code": cand["sfda_code"],
+                    "gtin": cand["gtin"],
+                    "strength": cand["strength"],
+                    "dosage_form": cand["dosage_form"],
+                    "route": cand["route"],
+                    "is_high_alert": cand["is_high_alert"],
+                    "high_alert_class": cand["high_alert_class"],
+                    "calibrated_probability": round(row_info["prob"], 6),
+                    "calibrated_probability_pct": round(row_info["prob"] * 100.0, 2),
+                    "v40_contextual_score": v40_score,
+                    "v40_model_active": v40_model_active,
+                    "risk_tier": row_info["risk_tier"],
+                    "poca_tier": row_info["poca_tier"],
+                    "evidence_cohort": row_info["evidence_cohort"],
+                    "source_origin": row_info["source_origin"],
+                    "tier4_hard_stop": row_info["tier4_hard_stop"],
+                    "clinical_action": row_info["clinical_action"],
+                    "either_high_alert": row_info["either_high_alert"],
+                    "both_high_alert": row_info["both_high_alert"],
+                    "same_dosage_form": same_form,
+                    "same_route": same_rt,
+                    "same_strength": same_str,
+                    "context_comparison": {
                         "same_dosage_form": same_form,
                         "same_route": same_rt,
                         "same_strength": same_str,
-                        "context_comparison": {
-                            "same_dosage_form": same_form,
-                            "same_route": same_rt,
-                            "same_strength": same_str,
-                            "shared_attributes_count": int(same_form) + int(same_rt) + int(same_str),
-                        },
-                        "poca_scores": {
-                            "orthographic": round(row_info["poca_ortho"], 4),
-                            "phonetic": round(row_info["poca_phon"], 4),
-                            "combined": round(row_info["poca_comb"], 4),
-                            "tfidf_char_cosine": round(row_info["tfidf_cos"], 4),
-                        },
-                        "tall_man_pair": tall_man,
-                        "shap_base_value": round(shap_base, 4),
-                        "top_shap_drivers": top_shap_drivers,
-                        "guidance_en": row_info["guidance_en"],
-                        "guidance_ar": row_info["guidance_ar"],
-                    }
-                )
+                        "shared_attributes_count": int(same_form) + int(same_rt) + int(same_str),
+                    },
+                    "poca_scores": {
+                        "orthographic": round(row_info["poca_ortho"], 4),
+                        "phonetic": round(row_info["poca_phon"], 4),
+                        "combined": round(row_info["poca_comb"], 4),
+                        "tfidf_char_cosine": round(row_info["tfidf_cos"], 4),
+                    },
+                    "tall_man_pair": tall_man,
+                    "shap_base_value": round(shap_base, 4),
+                    "top_shap_drivers": top_shap_drivers,
+                    "guidance_en": row_info["guidance_en"],
+                    "guidance_ar": row_info["guidance_ar"],
+                }
+                if v50_info is not None:
+                    match_item["model_version"] = v50_info["model_version"]
+                    match_item["shap_groups"] = v50_info["shap_groups"]
+                    match_item["arabic_translit_a"] = v50_info["arabic_translit_a"]
+                    match_item["arabic_translit_b"] = v50_info["arabic_translit_b"]
+                lasa_matches.append(match_item)
 
         any_match_hard_stop = any(m["tier4_hard_stop"] for m in lasa_matches)
         overall_hard_stop = bool(scan_ha or any_match_hard_stop)
@@ -839,6 +844,7 @@ class HybridSFDALasaMatcher:
             },
             "tier4_hard_stop": overall_hard_stop,
             "highest_risk_tier": highest_risk_tier,
+            "model_version": ml.model_version,
             "v40_model_active": v40_model_active,
             "v40_contextual_score": top_v40_contextual_score,
             "clinical_alert_en": clinical_alert_en,
