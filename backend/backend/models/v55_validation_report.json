@@ -1,0 +1,148 @@
+{
+  "suite_version": "5.5-PRO-5-model-pharmacy-safety-os",
+  "generated_at_utc": "2027-01-01T12:17:11.654322+00:00",
+  "zero_pii_verified": true,
+  "render_free_tier_safe": true,
+  "total_new_ml_size_kb": 1208.7,
+  "alert_fatigue_model": {
+    "model_name": "v55_alert_fatigue_lgbm_distilled",
+    "architecture": "3-Teacher Ensemble (LGBM + CatBoost + XGBoost) -> Distilled LGBM Student",
+    "validation_mode": "ismp_clinical_protocol_pre_pilot_baseline",
+    "samples": 24000,
+    "cv_folds": 5,
+    "teacher_oof_roc_auc": {
+      "lgbm": 0.99304,
+      "catboost": 0.99413,
+      "xgboost": 0.99296,
+      "ensemble": 0.99366
+    },
+    "roc_auc": 0.99143,
+    "pr_auc": 0.9969,
+    "mcc_at_050": 0.8848,
+    "brier_score": 0.03015,
+    "median_latency_ms": 0.0515,
+    "artifact_size_kb": 819.3,
+    "top_features": [
+      {
+        "feature": "prior_overrides_in_shift",
+        "gain_share_pct": 36.49
+      },
+      {
+        "feature": "is_high_alert",
+        "gain_share_pct": 14.55
+      },
+      {
+        "feature": "prior_alerts_in_shift",
+        "gain_share_pct": 14.44
+      },
+      {
+        "feature": "lasa_risk_score",
+        "gain_share_pct": 6.76
+      },
+      {
+        "feature": "rx_drug_count",
+        "gain_share_pct": 4.76
+      }
+    ],
+    "train_seconds": 39.59
+  },
+  "ncc_merp_triage_model": {
+    "model_name": "v55_ncc_merp_triage",
+    "validation_mode": "curated_bilingual_clinical_corpus_v2_zero_template_leakage",
+    "unique_base_templates": 161,
+    "augmented_samples": 966,
+    "cv_folds": 5,
+    "error_category_accuracy": 0.9627,
+    "error_category_macro_f1": 0.9666,
+    "ncc_merp_accuracy": 0.9627,
+    "ncc_merp_macro_f1": 0.9589,
+    "median_latency_ms": 7.542,
+    "artifact_size_kb": 838.0,
+    "train_seconds": 6.61
+  },
+  "rx_priority_model": {
+    "model_name": "v55_rx_priority_lgbm_distilled",
+    "architecture": "3-Teacher Ensemble (LGBM + CatBoost + XGBoost) -> Distilled LGBM Student",
+    "validation_mode": "mrci_crcl_ismp_triage_pre_pilot_baseline",
+    "samples": 24000,
+    "cv_folds": 5,
+    "teacher_oof_roc_auc": {
+      "lgbm": 0.99409,
+      "catboost": 0.99492,
+      "xgboost": 0.99417,
+      "ensemble": 0.99458
+    },
+    "roc_auc": 0.9937,
+    "pr_auc": 0.99638,
+    "mcc_at_050": 0.9098,
+    "brier_score": 0.02986,
+    "median_latency_ms": 0.0449,
+    "artifact_size_kb": 804.6,
+    "top_features": [
+      {
+        "feature": "drug_count",
+        "gain_share_pct": 19.64
+      },
+      {
+        "feature": "high_alert_count",
+        "gain_share_pct": 17.77
+      },
+      {
+        "feature": "critical_ddi_count",
+        "gain_share_pct": 15.99
+      },
+      {
+        "feature": "narrow_ti_drug_count",
+        "gain_share_pct": 15.33
+      },
+      {
+        "feature": "crcl_below_30",
+        "gain_share_pct": 8.75
+      }
+    ],
+    "train_seconds": 36.09
+  },
+  "training_adaptive_model": {
+    "model_name": "v55_training_adaptive_lgbm_distilled",
+    "architecture": "3-Teacher Ensemble (LGBM + CatBoost + XGBoost) -> Distilled LGBM Student",
+    "validation_mode": "ebbinghaus_ismp_human_factors_baseline",
+    "samples": 24000,
+    "cv_folds": 5,
+    "teacher_oof_roc_auc": {
+      "lgbm": 0.98932,
+      "catboost": 0.99117,
+      "xgboost": 0.98926,
+      "ensemble": 0.99034
+    },
+    "roc_auc": 0.98913,
+    "pr_auc": 0.99539,
+    "mcc_at_050": 0.8694,
+    "brier_score": 0.03744,
+    "median_latency_ms": 0.0498,
+    "artifact_size_kb": 820.4,
+    "top_features": [
+      {
+        "feature": "pharmacist_exp_tier",
+        "gain_share_pct": 25.94
+      },
+      {
+        "feature": "orthographic_sim",
+        "gain_share_pct": 20.78
+      },
+      {
+        "feature": "arabic_phonetic_sim",
+        "gain_share_pct": 19.34
+      },
+      {
+        "feature": "alphabetically_adjacent",
+        "gain_share_pct": 9.72
+      },
+      {
+        "feature": "same_dosage_form",
+        "gain_share_pct": 8.95
+      }
+    ],
+    "train_seconds": 29.95
+  },
+  "total_v55_ml_size_kb": 3282.3
+}
